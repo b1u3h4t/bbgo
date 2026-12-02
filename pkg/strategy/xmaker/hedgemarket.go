@@ -196,8 +196,8 @@ type HedgeMarket struct {
 	book      *types.StreamOrderBook
 	depthBook *types.DepthBook
 
-	// bookUpdateMonitor, when bound via BindBookUpdateMonitor, polls a fresh
-	// snapshot of book via REST when its update frequency drops too low.
+	// bookUpdateMonitor, when bound via BindBookUpdateMonitor, reconnects
+	// stream (and so resyncs book) when its update frequency drops too low.
 	bookUpdateMonitor *types.StreamBookMonitor
 
 	quotingPrice         *types.Ticker
@@ -216,6 +216,8 @@ type HedgeMarket struct {
 	orderStore        *core.OrderStore
 	tradeCollector    *core.TradeCollector
 	activeMakerOrders *bbgo.ActiveOrderBook
+
+	orderTimingTracker *types.OrderTimingTracker
 
 	logger logrus.FieldLogger
 
@@ -280,11 +282,14 @@ func NewHedgeMarket(
 	})
 
 	activeMakerOrders := bbgo.NewActiveOrderBook(symbol)
-	session.UserDataStream.OnOrderUpdate(func(order types.Order) {
-		if symbol != "" && order.Symbol != symbol {
-			return
-		}
 
+	// more than one HedgeMarket can exist for the same symbol (different sessions under
+	// SplitHedge), so the metrics label needs the session name to stay unique.
+	orderTimingTracker := types.NewOrderTimingTracker(
+		types.OttWithSymbol(strings.Join([]string{session.Name, symbol}, "-")),
+	)
+
+	session.UserDataStream.OnOrderUpdate(types.OrderWith(symbol, func(order types.Order) {
 		// same ownership rationale as the trade update handler above: orderStore only
 		// ever contains orders this HedgeMarket itself submitted, so an order update
 		// for an order we don't recognize belongs to a sibling instance sharing this
@@ -296,7 +301,8 @@ func NewHedgeMarket(
 
 		orderStore.HandleOrderUpdate(order)
 		activeMakerOrders.OrderUpdateHandler(order)
-	})
+		recordOrderTimingUpdate(orderTimingTracker, order)
+	}))
 
 	// default logger
 	logFields := logrus.Fields{
@@ -331,6 +337,8 @@ func NewHedgeMarket(
 		tradeCollector:    tradeCollector,
 		activeMakerOrders: activeMakerOrders,
 
+		orderTimingTracker: orderTimingTracker,
+
 		hedgedC: make(chan struct{}, 2),
 		doneC:   make(chan struct{}),
 
@@ -357,6 +365,7 @@ func NewHedgeMarket(
 		m.positionExposure.Close(delta)
 		m.logger.Infof("trade collector received trade: %+v, position delta: %f, position exposure: %s",
 			trade, delta.Float64(), m.positionExposure.String())
+		m.orderTimingTracker.RecordTradeUpdate(trade, trade.Time.Time())
 	})
 
 	return m
@@ -481,49 +490,37 @@ func (m *HedgeMarket) isAvailable() bool {
 	return true
 }
 
-// cloneBookUpdateMonitor copies the Enabled/StaleThreshold settings from a
+// cloneBookUpdateMonitor copies the Enabled/StaleThreshold/ReconnectCooldown settings from a
 // shared template into a fresh, independent StreamBookMonitor — each
 // HedgeMarket needs its own instance because StreamBookMonitor.Bind holds
 // per-book mutable state.
 func cloneBookUpdateMonitor(template *types.StreamBookMonitor) *types.StreamBookMonitor {
 	return &types.StreamBookMonitor{
-		Enabled:        template.Enabled,
-		StaleThreshold: template.StaleThreshold,
+		Enabled:           template.Enabled,
+		StaleThreshold:    template.StaleThreshold,
+		ReconnectCooldown: template.ReconnectCooldown,
 	}
 }
 
 // BindBookUpdateMonitor binds monitor to this market's own order book, so
-// GetQuotePrice/GetQuotePriceBySessionBalances can poll a fresh snapshot via
-// REST when the book goes stale.
+// GetQuotePrice/GetQuotePriceBySessionBalances can reconnect the book's
+// dedicated stream when the book goes stale.
 func (m *HedgeMarket) BindBookUpdateMonitor(monitor *types.StreamBookMonitor) {
 	m.bookUpdateMonitor = monitor
 	monitor.Bind(m.book)
 }
 
-// refreshBookIfStale polls a fresh order book snapshot via REST if
-// bookUpdateMonitor reports the book stale. Best-effort: failures are
-// logged, not propagated, so a price read never blocks on a REST error.
-func (m *HedgeMarket) refreshBookIfStale() {
+// reconnectBookIfStale reconnects this market's dedicated book stream if
+// bookUpdateMonitor reports the book stale. The book is resynced from the
+// stream's own sequenced snapshot rather than a REST poll, which would break
+// the update sequence. Throttled by the monitor's ReconnectCooldown.
+func (m *HedgeMarket) reconnectBookIfStale() {
 	if m.bookUpdateMonitor == nil || !m.bookUpdateMonitor.Enabled {
 		return
 	}
-	if !m.bookUpdateMonitor.IsStale(time.Now()) {
-		return
-	}
 
-	depthService, ok := m.session.Exchange.(types.ExchangeDepthQueryService)
-	if !ok {
-		return
-	}
-
-	ctx := m.tradingCtx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	m.logger.Warnf("hedge market (%s) book is stale, attempting to poll via REST", m.SymbolSelector)
-	if err := m.bookUpdateMonitor.PollUpdate(ctx, depthService); err != nil {
-		m.logger.WithError(err).Warnf("unable to poll hedge market order book via REST")
+	if m.bookUpdateMonitor.ReconnectIfStale(time.Now()) {
+		m.logger.Warnf("hedge market (%s) book is stale, reconnecting its stream", m.SymbolSelector)
 	}
 }
 
@@ -559,8 +556,13 @@ func (m *HedgeMarket) submitOrder(ctx context.Context, submitOrder types.SubmitO
 
 	defer m.tradeCollector.Process()
 
+	sendAt := time.Now()
+
 	createdOrders, _, err := bbgo.BatchPlaceOrder(
-		ctx, m.session.Exchange, orderCreateCallback, submitOrders...,
+		ctx, m.session.Exchange, func(createdOrder types.Order) {
+			orderCreateCallback(createdOrder)
+			m.orderTimingTracker.RecordOrder(createdOrder, sendAt)
+		}, submitOrders...,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to submit order: %w, order: %+v", err, submitOrder)
@@ -582,7 +584,7 @@ func (m *HedgeMarket) submitOrder(ctx context.Context, submitOrder types.SubmitO
 // - Else if QuotingDepth is configured, delegate to GetQuotePriceByBaseAmount.
 // - Else, fall back to best bid/ask with fee application.
 func (m *HedgeMarket) GetQuotePrice() (bid, ask fixedpoint.Value) {
-	m.refreshBookIfStale()
+	m.reconnectBookIfStale()
 
 	// Prefer configured quoting depth helpers when available to avoid code duplication.
 	if m.QuotingDepthInQuote.Sign() > 0 {
@@ -672,7 +674,7 @@ func (m *HedgeMarket) GetBaseQuoteAvailableBalances() (baseAvailable, quoteAvail
 // Prices are then adjusted by the configured fee mode and stored into
 // m.quotingPrice as a snapshot.
 func (m *HedgeMarket) GetQuotePriceBySessionBalances() (bid, ask fixedpoint.Value) {
-	m.refreshBookIfStale()
+	m.reconnectBookIfStale()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1017,6 +1019,7 @@ func (m *HedgeMarket) Start(ctx context.Context) error {
 	}
 
 	m.tradingCtx, m.cancelTrading = context.WithCancel(ctx)
+	m.orderTimingTracker.StartPruning(m.tradingCtx, 0)
 
 	m.logger.Infof("waiting for %s hedge market connectivity...", m.SymbolSelector)
 	select {

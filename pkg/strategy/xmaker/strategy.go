@@ -161,7 +161,7 @@ type StrategyConfig struct {
 	AdaptiveQuoteInterval *AdaptiveQuoteInterval `json:"adaptiveQuoteInterval,omitempty"`
 
 	// SourceBookUpdateMonitor tracks the source order book's update frequency
-	// and polls a fresh snapshot via REST when it drops too low.
+	// and reconnects its stream (resyncing the book) when it drops too low.
 	SourceBookUpdateMonitor *types.StreamBookMonitor `json:"sourceBookUpdateMonitor,omitempty"`
 
 	EnableSignalMargin bool `json:"enableSignalMargin"`
@@ -314,6 +314,8 @@ type Strategy struct {
 	depthSourceBook       *types.DepthBook
 
 	activeMakerOrders *bbgo.ActiveOrderBook
+
+	orderTimingTracker *types.OrderTimingTracker
 
 	hedgeErrorLimiter         *rate.Limiter
 	hedgeErrorRateReservation *rate.Reservation
@@ -1048,6 +1050,8 @@ func (s *Strategy) updateQuote(ctx context.Context) error {
 	// skip the cancel call entirely to avoid touching the exchange.
 	if !s.DryRun {
 		cancelMakerOrdersProfile := timeprofile.Start("cancelMakerOrders")
+		activeOrders := s.activeMakerOrders.Orders()
+		recordSendCancelOrders(s.orderTimingTracker, time.Now(), activeOrders...)
 		if err := s.activeMakerOrders.GracefulCancel(ctx, s.makerSession.Exchange); err != nil {
 			s.logger.Warnf("there are some %s orders not canceled, skipping placing maker orders", s.Symbol)
 			s.activeMakerOrders.Print()
@@ -1163,13 +1167,8 @@ func (s *Strategy) updateQuote(ctx context.Context) error {
 		}
 
 	} else {
-		if s.SourceBookUpdateMonitor != nil && s.SourceBookUpdateMonitor.Enabled && s.SourceBookUpdateMonitor.IsStale(now) {
-			s.logger.Warnf("source book (%s) is stale, attempting to poll via REST", s.hedgeSession.Name)
-			if depthService, ok := s.hedgeSession.Exchange.(types.ExchangeDepthQueryService); ok {
-				if err := s.SourceBookUpdateMonitor.PollUpdate(ctx, depthService); err != nil {
-					s.logger.WithError(err).Warnf("unable to poll source order book via REST")
-				}
-			}
+		if m := s.SourceBookUpdateMonitor; m != nil && m.Enabled && m.ReconnectIfStale(now) {
+			s.logger.Warnf("source book (%s) is stale, reconnecting its stream", s.hedgeSession.Name)
 		}
 
 		bestBid, bestAsk, hasPrice := s.sourceBook.BestBidAndAsk()
@@ -1864,9 +1863,14 @@ func (s *Strategy) updateQuote(ctx context.Context) error {
 
 	makerOrderPlacementProfile := timeprofile.Start("makerOrderPlacement")
 
+	sendAt := time.Now()
+
 	// we don't retry here, so errIdx is not used, if the order placement fails, we just skip this round
 	createdOrders, _, err := bbgo.BatchPlaceOrder(
-		ctx, s.makerSession.Exchange, s.makerOrderCreateCallback, formattedOrders...,
+		ctx, s.makerSession.Exchange, func(createdOrder types.Order) {
+			s.makerOrderCreateCallback(createdOrder)
+			s.orderTimingTracker.RecordOrder(createdOrder, sendAt)
+		}, formattedOrders...,
 	)
 
 	if err != nil {
@@ -2705,6 +2709,7 @@ func (s *Strategy) quoteWorker(ctx context.Context) {
 		if s.DryRun {
 			return
 		}
+		recordSendCancelOrders(s.orderTimingTracker, time.Now(), s.activeMakerOrders.Orders()...)
 		if err := s.activeMakerOrders.GracefulCancel(ctx, s.makerSession.Exchange); err != nil {
 			s.logger.WithError(err).Errorf("can not cancel %s orders", s.Symbol)
 		}
@@ -3143,12 +3148,6 @@ func (s *Strategy) CrossRun(
 			s.AdaptiveQuoteInterval.MinInterval.Duration(), s.AdaptiveQuoteInterval.MaxInterval.Duration())
 	}
 
-	if s.FastCancel != nil && s.FastCancel.Enabled {
-		if err := s.FastCancel.InitializeAndBind(sessions, s); err != nil {
-			return fmt.Errorf("fastCancel setup error: %w", err)
-		}
-	}
-
 	if s.EnableArbitrage {
 		s.makerBookStream = bbgo.NewBookStream(s.hedgeSession, s.SourceSymbol)
 		s.makerBook = types.NewStreamBook(s.Symbol, s.makerSession.ExchangeName)
@@ -3235,6 +3234,22 @@ func (s *Strategy) CrossRun(
 	s.activeMakerOrders = bbgo.NewActiveOrderBook(s.Symbol)
 	s.activeMakerOrders.BindStream(s.makerSession.UserDataStream)
 
+	s.orderTimingTracker = types.NewOrderTimingTracker(
+		types.OttWithSymbol(s.Symbol),
+		types.OttWithLogger(s.logger.WithField("component", "orderTimingTracker")),
+	)
+	s.orderTimingTracker.StartPruning(s.tradingCtx, 0)
+	s.makerSession.UserDataStream.OnOrderUpdate(types.OrderWith(s.Symbol, func(order types.Order) {
+		recordOrderTimingUpdate(s.orderTimingTracker, order)
+	}))
+
+	// FastCancel caches s.activeMakerOrders, so it must be bound after the active order book is created.
+	if s.FastCancel != nil && s.FastCancel.Enabled {
+		if err := s.FastCancel.InitializeAndBind(sessions, s); err != nil {
+			return fmt.Errorf("fastCancel setup error: %w", err)
+		}
+	}
+
 	s.orderStore = core.NewOrderStore(s.Symbol)
 	s.orderStore.BindStream(s.makerSession.UserDataStream)
 
@@ -3276,6 +3291,7 @@ func (s *Strategy) CrossRun(
 			}
 
 			s.ProfitStats.AddTrade(trade)
+			s.orderTimingTracker.RecordTradeUpdate(trade, trade.Time.Time())
 		},
 	)
 
