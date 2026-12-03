@@ -44,6 +44,11 @@ jobs:
         with:
           # Must match go.mod (upstream bumped to 1.27.4).
           go-version: "1.27.4"
+          # Self-hosted runner already keeps a warm module/build cache on disk.
+          # Default cache:true packs multi-GB GOMODCACHE+GOCACHE and uploads it
+          # after deploy; that hung at ~1MB/s and cancelled a successful deploy
+          # at the 45m job timeout (run 47045773726).
+          cache: false
 
       # Self-hosted runners run as github-runner (no sudo). Do not apt-install Node.
       # Do not set cache: yarn here — setup-node requires yarn on PATH before install.
@@ -51,6 +56,8 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: "20"
+          # Same rationale as setup-go: avoid Actions cache upload on this host.
+          package-manager-cache: false
 
       - name: Ensure yarn
         run: |
