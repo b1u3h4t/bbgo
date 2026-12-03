@@ -27,11 +27,16 @@ jobs:
         run: bash scripts/ci-bbgo-tmpdir.sh setup
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.4'
           # golangci-lint-action manages its own analysis cache; this is just
           # the module cache for the build it has to do first. Skip it on the
           # self-hosted push run, which keeps its own warm module cache.
           cache: ${{ github.event_name == 'pull_request' }}
+      - name: Force GOTOOLCHAIN=auto
+        # Re-assert after setup-go: self-hosted runner .env injects GOTOOLCHAIN=local.
+        run: |
+          echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
+          go version
       - name: golangci-lint
         # NOTE: .golangci.yml sets `issues-exit-code: 0`, so this step reports
         # findings but cannot fail. The green check it produces on every pull
@@ -41,6 +46,8 @@ jobs:
         uses: golangci/golangci-lint-action@v9
         with:
           version: 'v2.13'
+        env:
+          GOTOOLCHAIN: auto
       - name: Cleanup per-run tmpdir
         if: always()
         run: bash scripts/ci-bbgo-tmpdir.sh cleanup

@@ -42,7 +42,20 @@ staging="$BBGO_HOME/bbgo.new.$ts"
 echo "==> deploy $GIT_SHA -> $current"
 install -m 0755 "$NEW_BIN" "$staging"
 
-# Refuse if an unexpected second bbgo process is already running outside systemd
+# Drop orphan bbgo processes that are not the systemd unit MainPID (e.g. a
+# leftover manual `./bbgo run` after a previous restart race). Then refuse if
+# more than one process still remains.
+main_pid=$(systemctl show -p MainPID --value "$SERVICE" 2>/dev/null || true)
+if [[ -n "${main_pid:-}" && "$main_pid" != "0" ]]; then
+  for pid in $(pgrep -u "$(id -un)" -x bbgo || true); do
+    if [[ "$pid" != "$main_pid" ]]; then
+      echo "killing orphan bbgo pid=$pid (systemd MainPID=$main_pid)"
+      kill "$pid" 2>/dev/null || true
+    fi
+  done
+  sleep 2
+fi
+
 running=$(pgrep -u "$(id -un)" -x bbgo | wc -l | tr -d ' ')
 if [[ "$running" -gt 1 ]]; then
   echo "refusing deploy: found $running bbgo processes (expected <=1)" >&2
