@@ -66,6 +66,8 @@ jobs:
           GOTOOLCHAIN: auto
           BBGO_SSH_HOST: bbgo
           BBGO_HOME: /home/admin/bbgo
+          # Startup Sync can exceed 3m before :8080 binds; keep above that window.
+          BBGO_START_TIMEOUT: "360"
           GITHUB_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
