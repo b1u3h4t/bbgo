@@ -83,6 +83,10 @@ var orderQueryLimiter = rate.NewLimiter(5, 2)
 
 var queryTradeLimiter = rate.NewLimiter(1, 2)
 
+// queryKlineLimiter caps REST kline polling. Futures klines cost weight 5+ each;
+// without a limiter, analysis/backtest sync can exhaust the IP 2400/min budget.
+var queryKlineLimiter = rate.NewLimiter(rate.Every(200*time.Millisecond), 2)
+
 var dualSidePosition = false
 
 var testNet = false
@@ -124,6 +128,11 @@ func init() {
 
 	if n, ok := envvar.Int("BINANCE_QUERY_TRADES_RATE_LIMITER"); ok {
 		queryTradeLimiter = rate.NewLimiter(rate.Every(time.Duration(n)*time.Minute), 2)
+	}
+
+	if n, ok := envvar.Int("BINANCE_QUERY_KLINES_RATE_LIMITER"); ok && n > 0 {
+		// n = max kline REST requests per second
+		queryKlineLimiter = rate.NewLimiter(rate.Every(time.Second/time.Duration(n)), 2)
 	}
 
 	dualSidePosition, _ = envvar.Bool("BINANCE_ENABLE_FUTURES_HEDGE_MODE", false)
@@ -1580,6 +1589,10 @@ func (e *Exchange) SubmitOrder(ctx context.Context, order types.SubmitOrder) (cr
 func (e *Exchange) QueryKLines(
 	ctx context.Context, symbol string, interval types.Interval, options types.KLineQueryOptions,
 ) ([]types.KLine, error) {
+	if err := queryKlineLimiter.Wait(ctx); err != nil {
+		return nil, err
+	}
+
 	if e.IsDelivery {
 		return e.QueryDeliveryKLines(ctx, symbol, interval, options)
 	}

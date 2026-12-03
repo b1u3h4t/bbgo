@@ -4,11 +4,17 @@ import (
 	"context"
 	"time"
 
+	"golang.org/x/time/rate"
+
 	"github.com/c9s/bbgo/pkg/exchange/retry"
 	"github.com/c9s/bbgo/pkg/types"
 )
 
 var closedErrChan = make(chan error)
+
+// defaultTradeBatchLimiter spaces TradeBatchQuery pages so startup/history sync
+// does not stampede the exchange when many symbols catch up back-to-back.
+var defaultTradeBatchLimiter = rate.NewLimiter(rate.Every(350*time.Millisecond), 1)
 
 func init() {
 	close(closedErrChan)
@@ -18,6 +24,9 @@ type TradeBatchQuery struct {
 	types.ExchangeTradeHistoryService
 
 	DisableBackoff bool
+
+	// Limiter overrides the default page pacing; nil uses defaultTradeBatchLimiter.
+	Limiter *rate.Limiter
 }
 
 func (e TradeBatchQuery) Query(
@@ -28,8 +37,14 @@ func (e TradeBatchQuery) Query(
 		options.EndTime = &now
 	}
 
+	limiter := e.Limiter
+	if limiter == nil {
+		limiter = defaultTradeBatchLimiter
+	}
+
 	query := &AsyncTimeRangedBatchQuery{
-		Type: types.Trade{},
+		Type:    types.Trade{},
+		Limiter: limiter,
 		Q: func(startTime, endTime time.Time) (interface{}, error) {
 			return retry.QueryTradesUntilSuccessfulLite(
 				ctx,

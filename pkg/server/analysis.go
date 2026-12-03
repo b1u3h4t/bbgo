@@ -28,7 +28,7 @@ func (s *Server) registerAnalysisRoutes(r *gin.Engine) {
 	r.GET("/api/analysis/prospec", s.analysisProspec)
 	r.GET("/api/analysis/grid-calc", s.analysisGridCalc)
 	r.GET("/api/analysis/pnl/today", s.analysisTodayPnL)
-	r.GET("/api/analysis/pnl", s.analysisTodayPnL) // ?period=today|7d|30d|90d (+ daily series)
+	r.GET("/api/analysis/pnl", s.analysisTodayPnL) // ?period=today|7d|30d|90d|180d (+ daily series)
 	r.GET("/api/analysis/klines", s.analysisKlines)
 	r.GET("/api/analysis/cvd", s.analysisCVD)
 	r.GET("/api/analysis/obi", s.analysisOBI)
@@ -56,6 +56,9 @@ func analysisPnLRange(period string, now time.Time, loc *time.Location) (start, 
 	case "90d", "90day", "quarter":
 		start = day0.AddDate(0, 0, -89)
 		label = "90d"
+	case "180d", "180day", "halfyear":
+		start = day0.AddDate(0, 0, -179)
+		label = "180d"
 	default:
 		start = day0
 		label = "today"

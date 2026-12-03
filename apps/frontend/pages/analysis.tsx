@@ -97,13 +97,14 @@ const PROSPEC_INTERVALS: { value: string; label: string }[] = [
   { value: '1d', label: '日线' },
 ];
 
-type PnlPeriod = 'today' | '7d' | '30d' | '90d';
+type PnlPeriod = 'today' | '7d' | '30d' | '90d' | '180d';
 
 const PNL_PERIOD_LABEL: Record<PnlPeriod, string> = {
   today: '今日',
   '7d': '7日',
   '30d': '30日',
   '90d': '90日',
+  '180d': '180日',
 };
 
 function pnlColor(v: number) {
@@ -1646,6 +1647,7 @@ export default function AnalysisPage() {
               <ToggleButton value="7d">近7天</ToggleButton>
               <ToggleButton value="30d">近30天</ToggleButton>
               <ToggleButton value="90d">近90天</ToggleButton>
+              <ToggleButton value="180d">近180天</ToggleButton>
             </ToggleButtonGroup>
             <Button
               variant="contained"

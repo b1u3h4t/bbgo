@@ -15,9 +15,18 @@ import (
 	"github.com/c9s/bbgo/pkg/types"
 )
 
+const (
+	// Background sync must stay well under Binance IP REQUEST_WEIGHT (2400/min).
+	analysisKlineSyncInterval   = 15 * time.Minute
+	analysisKlineQueryGap       = 800 * time.Millisecond
+	analysisKlineRateLimitPause = 20 * time.Minute
+	analysisKlineStartupDelay   = 8 * time.Minute
+)
+
 var (
-	analysisKlineSyncOnce sync.Once
-	analysisKlineSyncMu   sync.Mutex
+	analysisKlineSyncOnce    sync.Once
+	analysisKlineSyncMu      sync.Mutex
+	analysisKlinePausedUntil time.Time
 )
 
 func (s *Server) analysisBacktestService() *service.BacktestService {
@@ -219,10 +228,10 @@ func (s *Server) startAnalysisKlineSync() {
 
 func (s *Server) analysisKlineSyncLoop() {
 	// Stay clear of the startup sync burst, which already uses most of the IP weight budget.
-	time.Sleep(5 * time.Minute)
+	time.Sleep(analysisKlineStartupDelay)
 	s.runAnalysisKlineSync(context.Background())
 
-	ticker := time.NewTicker(15 * time.Minute)
+	ticker := time.NewTicker(analysisKlineSyncInterval)
 	defer ticker.Stop()
 	for range ticker.C {
 		s.runAnalysisKlineSync(context.Background())
@@ -234,6 +243,11 @@ func (s *Server) runAnalysisKlineSync(ctx context.Context) {
 		return
 	}
 	defer analysisKlineSyncMu.Unlock()
+
+	if now := time.Now(); now.Before(analysisKlinePausedUntil) {
+		log.Debugf("analysis kline sync skipped: rate-limit pause until %s", analysisKlinePausedUntil.Format(time.RFC3339))
+		return
+	}
 
 	bt := s.analysisBacktestService()
 	if bt == nil || s.Environ == nil {
@@ -262,30 +276,43 @@ func (s *Server) runAnalysisKlineSync(ctx context.Context) {
 	for sym := range symbols {
 		symList = append(symList, sym)
 	}
+	sort.Strings(symList)
 
 	end := time.Now()
-	log.Infof("analysis kline sync start: %d symbols × %d intervals", len(symList), len(analysisSyncIntervals()))
+	intervals := analysisSyncIntervals()
+	log.Infof("analysis kline sync start: %d symbols × %d intervals", len(symList), len(intervals))
+	synced, skipped := 0, 0
 	for _, sym := range symList {
-		for _, iv := range analysisSyncIntervals() {
+		for _, iv := range intervals {
 			start := end.Add(-14 * 24 * time.Hour)
 			if k, err := bt.QueryKLine(session.Exchange, sym, iv, "DESC", 1); err == nil && k != nil {
-				// resume from last stored bar
+				// Tip still covers the current/previous bar → DB is warm; skip REST.
+				if end.Sub(k.EndTime.Time()) < iv.Duration() {
+					skipped++
+					continue
+				}
 				start = k.StartTime.Time()
 			}
 			if err := bt.SyncKLineByInterval(ctx, session.Exchange, sym, iv, start, end); err != nil {
 				if batch.IsRateLimitError(err) {
 					// Requests sent while rate-limited or banned extend the IP ban.
-					log.WithError(err).Warn("analysis kline sync aborted: rate limited")
+					analysisKlinePausedUntil = time.Now().Add(analysisKlineRateLimitPause)
+					log.WithError(err).Warnf(
+						"analysis kline sync aborted: rate limited, pause until %s",
+						analysisKlinePausedUntil.Format(time.RFC3339),
+					)
 					return
 				}
 				log.WithError(err).Warnf("analysis SyncKLine %s %s", sym, iv)
+			} else {
+				synced++
 			}
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(250 * time.Millisecond):
+			case <-time.After(analysisKlineQueryGap):
 			}
 		}
 	}
-	log.Info("analysis kline sync done")
+	log.Infof("analysis kline sync done: synced=%d skipped_fresh=%d", synced, skipped)
 }
