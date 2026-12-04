@@ -83,7 +83,12 @@ func NewExchange(
 ) (*Exchange, error) {
 	ex := sourceExchange
 
-	if gap := config.GetAccount(sourceName.String()).ExpireOrdersOnGap; gap != nil && gap.Duration() < 0 {
+	configAccount := config.GetAccount(sourceName.String())
+	if err := validateFeePerUnit(config.FeeMode, configAccount); err != nil {
+		return nil, err
+	}
+
+	if gap := configAccount.ExpireOrdersOnGap; gap != nil && gap.Duration() < 0 {
 		return nil, fmt.Errorf("backtest: expireOrdersOnGap can not be negative, got %s", gap.Duration())
 	}
 
@@ -93,8 +98,6 @@ func NewExchange(
 	}
 
 	startTime := config.StartTime.Time()
-	configAccount := config.GetAccount(sourceName.String())
-
 	account := &types.Account{
 		MakerFeeRate: configAccount.MakerFeeRate,
 		TakerFeeRate: configAccount.TakerFeeRate,
@@ -150,6 +153,8 @@ func (e *Exchange) _addMatchingBook(symbol string, market types.Market) {
 		Market:               market,
 		closedOrders:         make(map[uint64]types.Order),
 		feeModeFunction:      getFeeModeFunction(e.config.FeeMode),
+		makerFeePerUnit:      configAccount.MakerFeePerUnit,
+		takerFeePerUnit:      configAccount.TakerFeePerUnit,
 		pessimisticMakerFill: configAccount.PessimisticMakerFill,
 		Leverage:             fixedpoint.One,
 	}
