@@ -342,3 +342,40 @@ func TestCleanGridMaxBaseFormula(t *testing.T) {
 	_ = s.Position.ModifyBase(fixedpoint.NewFromFloat(maxBase + 0.01))
 	assert.False(t, s.isCleanGridInventory())
 }
+
+// XRP production incident: recover canceled sell@0.9207 via avgCost (0.9235) while
+// repairMissingReverseOrders re-placed it via pin entry 0.9142 — endless churn.
+func TestCancelUnprofitableGateMatchesRepair_XRPPin(t *testing.T) {
+	market := types.Market{
+		Symbol:        "XRPUSDT",
+		BaseCurrency:  "XRP",
+		QuoteCurrency: "USDT",
+		MinQuantity:   fixedpoint.NewFromFloat(0.1),
+		MinNotional:   fixedpoint.NewFromFloat(5),
+		TickSize:      fixedpoint.NewFromFloat(0.0001),
+		StepSize:      fixedpoint.NewFromFloat(0.1),
+	}
+	s := &Strategy{
+		Position:   types.NewPositionFromMarket(market),
+		Market:     market,
+		FeeRate:    fixedpoint.NewFromFloat(0.0002),
+		LowerPrice: fixedpoint.NewFromFloat(0.9142),
+		UpperPrice: fixedpoint.NewFromFloat(0.9731),
+		GridNum:    10,
+		QuantityOrAmount: bbgo.QuantityOrAmount{
+			Quantity: fixedpoint.NewFromFloat(1589.1),
+		},
+	}
+	s.setGrid(s.newGrid())
+	_ = s.Position.ModifyBase(fixedpoint.NewFromFloat(4867.1))
+	_ = s.Position.ModifyAverageCost(fixedpoint.NewFromFloat(0.9235028153431))
+	assert.True(t, s.isCleanGridInventory())
+
+	sell := fixedpoint.NewFromFloat(0.9207)
+	assert.False(t, s.isProfitableCloseAt(sell), "avgCost alone would cancel")
+
+	entry := s.twinEntryPriceForPin(types.SideTypeSell, sell)
+	assert.True(t, entry.Sign() > 0, "sell pin must have twin buy entry")
+	assert.True(t, s.shouldPlaceGridOrderWithEntry(types.SideTypeSell, sell, entry),
+		"cancel must keep the pin that repair would place")
+}

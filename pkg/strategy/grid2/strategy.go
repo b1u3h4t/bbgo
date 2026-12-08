@@ -1974,6 +1974,31 @@ func (s *Strategy) isProfitableCloseAt(price fixedpoint.Value) bool {
 	return s.netCloseProfitAt(price).Sign() > 0
 }
 
+// twinEntryPriceForPin returns the opposite-side twin pin price for a grid pin
+// order (sell pin → buy below; buy pin → sell above). Zero if grid/pins missing
+// or price is not on the ladder.
+func (s *Strategy) twinEntryPriceForPin(side types.SideType, price fixedpoint.Value) fixedpoint.Value {
+	grid := s.getGrid()
+	if grid == nil || len(grid.Pins) < 2 {
+		return fixedpoint.Zero
+	}
+	for i := 1; i < len(grid.Pins); i++ {
+		sell := fixedpoint.Value(grid.Pins[i])
+		buy := fixedpoint.Value(grid.Pins[i-1])
+		switch side {
+		case types.SideTypeSell:
+			if sell.Compare(price) == 0 {
+				return buy
+			}
+		case types.SideTypeBuy:
+			if buy.Compare(price) == 0 {
+				return sell
+			}
+		}
+	}
+	return fixedpoint.Zero
+}
+
 // shouldPlaceGridOrder is false when the order would close/reduce the position
 // at a loss after fees, or when LongOnly/ShortOnly would open the wrong side naked.
 // Opening / flat sides otherwise pass — "平仓一定要盈利".

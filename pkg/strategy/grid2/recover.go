@@ -184,8 +184,20 @@ func (s *Strategy) recover(ctx context.Context) error {
 		return nil
 	}
 
+	if s.getGrid() == nil {
+		// Intentional CloseGrid sets gridStopped; do not rebuild from history.
+		if s.gridStopped.Load() {
+			s.logger.Info("[Recover] grid was closed, skip rebuilding grid")
+			return nil
+		}
+		s.setGrid(s.newGrid())
+	}
+
 	// Drop closing orders that would lock in a loss (e.g. WLD short: buy above avgCost).
 	// Only grid pins — never cancel the user's manual TP/SL/algo.
+	// Must run after setGrid so the cancel gate matches repairMissingReverseOrders
+	// (pin round-trip when clean; avgCost when dirty). Otherwise recover cancels a
+	// below-avgCost pin sell and repair immediately re-places it — endless churn.
 	if err := s.cancelUnprofitableClosingOrders(ctx, openOrders); err != nil {
 		s.logger.WithError(err).Warn("[Recover] cancel unprofitable closing orders failed")
 	} else {
@@ -195,15 +207,6 @@ func (s *Strategy) recover(ctx context.Context) error {
 			return err
 		}
 		openOrders = s.filterStrategyGridPinOpenOrders(openOrders)
-	}
-
-	if s.getGrid() == nil {
-		// Intentional CloseGrid sets gridStopped; do not rebuild from history.
-		if s.gridStopped.Load() {
-			s.logger.Info("[Recover] grid was closed, skip rebuilding grid")
-			return nil
-		}
-		s.setGrid(s.newGrid())
 	}
 
 	pins := s.getGrid().Pins
@@ -482,13 +485,17 @@ func (s *Strategy) cancelUnprofitableClosingOrders(ctx context.Context, openOrde
 		if !s.isClosingOrderSide(o.Side) {
 			continue
 		}
-		if s.isProfitableCloseAt(o.Price) {
+		// Same gate as placement/repair: clean inventory uses the twin pin entry,
+		// dirty inventory uses whole-position avgCost. Do not cancel what repair
+		// would immediately put back.
+		entry := s.twinEntryPriceForPin(o.Side, o.Price)
+		if s.shouldPlaceGridOrderWithEntry(o.Side, o.Price, entry) {
 			continue
 		}
 		s.logger.Infof(
-			"[Recover] cancel unprofitable closing %s #%d @ %s (base=%s avgCost=%s gross=%s fee=%s net=%s feeRate=%s)",
+			"[Recover] cancel unprofitable closing %s #%d @ %s (base=%s avgCost=%s entry=%s gross=%s fee=%s net=%s feeRate=%s)",
 			o.Side, o.OrderID, o.Price.String(),
-			base.String(), avg.String(),
+			base.String(), avg.String(), entry.String(),
 			s.Position.UnrealizedProfit(o.Price).String(),
 			s.estimatedCloseFee(o.Price).String(),
 			s.netCloseProfitAt(o.Price).String(),
