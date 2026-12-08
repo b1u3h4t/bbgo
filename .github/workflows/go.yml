@@ -386,7 +386,9 @@ jobs:
         LOG="/tmp/bbgo-gotest-${{ github.run_id }}.txt"
         set +e
         # count=1 is enough on CI; -count 3 triples wall time. -race stays for data races.
-        go test -count=1 -race -coverprofile coverage.txt -covermode atomic ./pkg/... 2>&1 | tee "$LOG"
+        # -p 1: self-hosted bbgo runner is ~2Gi RAM and shares host with prod bbgo /
+        # MySQL / Postgres; parallel -race link of pkg/... OOMs (link: signal: killed).
+        go test -p 1 -count=1 -race -coverprofile coverage.txt -covermode atomic ./pkg/... 2>&1 | tee "$LOG"
         ec=${PIPESTATUS[0]}
         set -e
         if [ "$ec" -ne 0 ]; then
@@ -422,7 +424,7 @@ jobs:
         export DB_DSN="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_HOST_PORT}/${CI_PG_DB}?sslmode=disable"
         LOG="/tmp/bbgo-gotest-pg-${{ github.run_id }}.txt"
         set +e
-        go test -count=1 -race \
+        go test -p 1 -count=1 -race \
           -coverprofile coverage_pg.txt -covermode atomic \
           ./pkg/service/ ./pkg/strategy/xfundingv2/ \
           -run 'PostgresCISchema|RoundInsert' 2>&1 | tee "$LOG"
