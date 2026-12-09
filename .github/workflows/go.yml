@@ -6,12 +6,12 @@ on:
     - "main"
   pull_request:
 
-# Cancel an in-progress run when the branch is pushed again. Without this every
-# push to a pull request starts another full ~8 minute run alongside the one it
-# supersedes.
+# PRs: cancel superseded runs (fast iteration). main: let the in-flight Go job
+# finish — self-hosted -p 1 -race takes ~30m+, and a follow-up push otherwise
+# leaves a cancelled red check on the previous SHA (e.g. run 48194145117).
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -27,7 +27,7 @@ jobs:
     timeout-minutes: ${{ github.event_name == 'pull_request' && 25 || 45 }}
     concurrency:
       group: go-ci-${{ github.event_name }}-${{ github.ref }}
-      cancel-in-progress: true
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
     strategy:
       matrix:
