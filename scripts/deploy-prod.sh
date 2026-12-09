@@ -70,7 +70,10 @@ if [[ -f "$FRONTEND_DIR/out/index.html" ]]; then
 fi
 
 echo "==> remote swap"
+# Forward health timeout: CI sets BBGO_START_TIMEOUT but the remote script is a
+# fresh shell that would otherwise fall back to its own default.
+START_TIMEOUT=${BBGO_START_TIMEOUT:-360}
 ssh -o BatchMode=yes -o IdentitiesOnly=yes "$SSH_HOST" \
-  "BBGO_HOME='$BBGO_HOME' bash /tmp/deploy-prod-remote.sh '$REMOTE_TMP' '$GIT_SHA' && rm -f '$REMOTE_TMP' /tmp/deploy-prod-remote.sh"
+  "BBGO_HOME='$BBGO_HOME' BBGO_START_TIMEOUT='$START_TIMEOUT' bash /tmp/deploy-prod-remote.sh '$REMOTE_TMP' '$GIT_SHA' && rm -f '$REMOTE_TMP' /tmp/deploy-prod-remote.sh"
 
 echo "==> done"

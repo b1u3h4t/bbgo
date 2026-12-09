@@ -175,16 +175,6 @@ func runConfig(basectx context.Context, cmd *cobra.Command, userConfig *bbgo.Con
 		return err
 	}
 
-	if !noSync {
-		if err := environ.Sync(tradingCtx, userConfig); err != nil {
-			return err
-		}
-
-		if userConfig.Sync != nil {
-			environ.BindSync(userConfig.Sync)
-		}
-	}
-
 	trader := bbgo.NewTrader(environ)
 	if err := trader.Configure(userConfig); err != nil {
 		return err
@@ -198,10 +188,8 @@ func runConfig(basectx context.Context, cmd *cobra.Command, userConfig *bbgo.Con
 		return err
 	}
 
-	if err := trader.Run(tradingCtx); err != nil {
-		return err
-	}
-
+	// Bind HTTP/gRPC before startup Sync so deploy health checks (and the
+	// dashboard) do not wait on trade/order history sync, which can take minutes.
 	if enableWebServer {
 		go func() {
 			s := &server.Server{
@@ -230,6 +218,20 @@ func runConfig(basectx context.Context, cmd *cobra.Command, userConfig *bbgo.Con
 				log.WithError(err).Errorf("grpc server bind error")
 			}
 		}()
+	}
+
+	if !noSync {
+		if err := environ.Sync(tradingCtx, userConfig); err != nil {
+			return err
+		}
+
+		if userConfig.Sync != nil {
+			environ.BindSync(userConfig.Sync)
+		}
+	}
+
+	if err := trader.Run(tradingCtx); err != nil {
+		return err
 	}
 
 	cmdutil.WaitForSignal(tradingCtx, syscall.SIGINT, syscall.SIGTERM)
