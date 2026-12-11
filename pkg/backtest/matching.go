@@ -103,14 +103,14 @@ type SimplePriceMatching struct {
 	balanceUpdateCallbacks []func(balances types.BalanceMap)
 }
 
-func (m *SimplePriceMatching) Prepare(srv service.BackTestable, exchange types.Exchange, startTime time.Time) error {
+func (m *SimplePriceMatching) Prepare(srv service.BackTestable, exchange *Exchange, startTime time.Time) error {
 	if !m.lastPrice.IsZero() {
 		// no prepare work needed
 		return nil
 	}
 	// set the last price
 	lastMinute := startTime.Add(-time.Minute).Truncate(time.Minute)
-	klines, err := srv.QueryKLinesBackward(exchange, m.Symbol, types.Interval1m, lastMinute, 1)
+	klines, err := srv.QueryKLinesBackward(exchange.publicExchange, m.Symbol, types.Interval1m, lastMinute, 1)
 	if err != nil {
 		return fmt.Errorf("failed to query last minute kline for symbol %s: %w", m.Symbol, err)
 	}

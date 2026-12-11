@@ -627,15 +627,14 @@ func (e *Exchange) GetFuturesClient() *binanceapi.FuturesRestClient {
 // QueryFuturesIncomeHistory queries the income history on the binance futures account.
 // Binance /fapi/v1/income defaults to limit=100 (max 1000); dense grid days easily exceed
 // 100 rows per incomeType, so this paginates with limit=1000 until the window is exhausted.
-// TODO: consider other futures platforms and design the common data structure for this
 func (e *Exchange) QueryFuturesIncomeHistory(
-	ctx context.Context, symbol string, incomeType binanceapi.FuturesIncomeType, startTime, endTime *time.Time,
-) ([]binanceapi.FuturesIncome, error) {
+	ctx context.Context, symbol string, incomeType types.FuturesIncomeType, startTime, endTime *time.Time,
+) ([]types.FuturesIncome, error) {
 	const pageLimit uint64 = 1000
 	const maxPages = 50
 
 	var (
-		all   []binanceapi.FuturesIncome
+		all   []types.FuturesIncome
 		seen  = make(map[int64]struct{})
 		start = startTime
 	)
@@ -645,7 +644,7 @@ func (e *Exchange) QueryFuturesIncomeHistory(
 		if symbol != "" {
 			req.Symbol(symbol)
 		}
-		req.IncomeType(incomeType)
+		req.IncomeType(binanceapi.FuturesIncomeType(incomeType))
 		req.Limit(pageLimit)
 		if start != nil {
 			req.StartTime(*start)
@@ -670,7 +669,7 @@ func (e *Exchange) QueryFuturesIncomeHistory(
 				}
 				seen[row.TranId] = struct{}{}
 			}
-			all = append(all, row)
+			all = append(all, toGlobalFuturesIncome(row))
 			added++
 		}
 
@@ -702,7 +701,7 @@ func (e *Exchange) QueryFundingFeeHistory(
 	}
 
 	resp, err := e.QueryFuturesIncomeHistory(
-		ctx, symbol, binanceapi.FuturesIncomeFundingFee, startTime, endTime,
+		ctx, symbol, types.FuturesIncomeFundingFee, startTime, endTime,
 	)
 	if err != nil {
 		return nil, err
@@ -715,8 +714,8 @@ func (e *Exchange) QueryFundingFeeHistory(
 			Symbol:   income.Symbol,
 			Asset:    income.Asset,
 			Amount:   income.Income,
-			Txn:      income.TranId,
-			Time:     income.Time.Time(),
+			Txn:      income.TxnID,
+			Time:     income.Time,
 		})
 	}
 

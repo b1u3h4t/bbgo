@@ -202,7 +202,7 @@ func (e *Exchange) Prepare(userConfig *bbgo.Config) error {
 		if _, found := symbols[m.Symbol]; !found {
 			continue
 		}
-		if err := m.Prepare(e.srv, e.publicExchange, startTime); err != nil {
+		if err := m.Prepare(e.srv, e, startTime); err != nil {
 			return fmt.Errorf("failed to prepare backtest exchange for %s: %w", e.sourceName, err)
 		}
 	}
@@ -304,7 +304,7 @@ func (e *Exchange) QueryAccountBalances(ctx context.Context) (types.BalanceMap, 
 func (e *Exchange) QueryKLines(
 	ctx context.Context, symbol string, interval types.Interval, options types.KLineQueryOptions,
 ) ([]types.KLine, error) {
-	// Use publicExchange so FuturesSettings (delivery/futures) select the correct kline table.
+	// query with the source exchange, as the kline stream does: it carries the futures setting that selects the kline table
 	if options.EndTime != nil {
 		return e.srv.QueryKLinesBackward(e.publicExchange, symbol, interval, *options.EndTime, 1000)
 	}
