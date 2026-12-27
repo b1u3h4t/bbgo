@@ -42,8 +42,8 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          # Must match go.mod (upstream bumped to 1.27.4).
-          go-version: "1.27.4"
+          # Must match go.mod (upstream bumped to 1.27.5).
+          go-version: "1.27.5"
           # Self-hosted runner already keeps a warm module/build cache on disk.
           # Default cache:true packs multi-GB GOMODCACHE+GOCACHE and uploads it
           # after deploy; that hung at ~1MB/s and cancelled a successful deploy

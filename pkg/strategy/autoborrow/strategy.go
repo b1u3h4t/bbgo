@@ -133,6 +133,11 @@ func (s *Strategy) Validate() error {
 		return fmt.Errorf("interestBudgetAlert is set but no interest budget is, set interestEstimate.budget")
 	}
 
+	// repaying while still borrowing past the budget would borrow the repaid debt again
+	if s.InterestBudgetAlert != nil && s.InterestBudgetAlert.RepayBeforeAlert && !s.InterestEstimate.limitsBorrow() {
+		return fmt.Errorf("interestBudgetAlert.repayBeforeAlert requires interestEstimate.budget.limitBorrow")
+	}
+
 	return nil
 }
 
@@ -746,6 +751,7 @@ func (s *Strategy) Run(ctx context.Context, orderExecutor bbgo.OrderExecutor, se
 
 	if cfg := s.InterestEstimate; cfg != nil && cfg.Interval.Duration() > 0 {
 		worker := newInterestEstimateWorker(s, session, cfg)
+		worker.repay = marginBorrowRepay.RepayMarginAsset
 		worker.syncedStore = bbgo.GetIsolationFromContext(ctx).GetPersistenceService().
 			NewStore(syncedStoreNamespace, session.ExchangeName.String(), session.Name)
 		release, err := worker.claimBudget()

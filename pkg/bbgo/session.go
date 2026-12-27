@@ -17,10 +17,12 @@ import (
 	"github.com/spf13/viper"
 
 	"github.com/c9s/bbgo/pkg/cache"
+	"github.com/c9s/bbgo/pkg/core"
 	"github.com/c9s/bbgo/pkg/envvar"
 	"github.com/c9s/bbgo/pkg/exchange/retry"
 	"github.com/c9s/bbgo/pkg/metrics"
 	"github.com/c9s/bbgo/pkg/pricesolver"
+	"github.com/c9s/bbgo/pkg/service"
 	currency2 "github.com/c9s/bbgo/pkg/types/currency"
 	"github.com/c9s/bbgo/pkg/util/templateutil"
 
@@ -193,6 +195,11 @@ type ExchangeSessionConfig struct {
 	Maintenance *MaintenanceConfig `json:"maintenance,omitempty" yaml:"maintenance,omitempty"`
 
 	SessionOptions map[string]any `json:"sessionOptions,omitempty" yaml:"sessionOptions,omitempty"`
+
+	// ExecutionFeedConfig enables the session's execution feed, which merges the
+	// user data stream with REST queries and emits each trade and order update
+	// once. See ExchangeSession.ExecutionFeed.
+	ExecutionFeedConfig *core.ExecutionFeedConfig `json:"executionFeed,omitempty" yaml:"executionFeed,omitempty"`
 }
 
 // ExchangeSession presents the exchange connection Session
@@ -211,11 +218,6 @@ type ExchangeSession struct {
 	accountMutex sync.Mutex
 
 	IsInitialized bool `json:"-" yaml:"-"`
-
-	// OrderExecutor is the default order executor for the session
-	//
-	// Deprecated: use GeneralOrderExecutor instead
-	OrderExecutor *ExchangeOrderExecutor `json:"orderExecutor,omitempty" yaml:"orderExecutor,omitempty"`
 
 	// UserDataStream is the user data connection stream of the exchange
 	// This stream is used for managing user data, such as orders, trades, balances, etc.
@@ -243,6 +245,12 @@ type ExchangeSession struct {
 	Exchange types.Exchange `json:"-" yaml:"-"`
 
 	marginInfoUpdater *MarginInfoUpdater
+
+	executionFeed *core.ExecutionFeed
+
+	// executionWriterLock is held while the execution feed writes the
+	// session's trades and orders to MySQL
+	executionWriterLock *service.ExecutionWriterLock
 
 	// Trades collects the executed trades from the exchange
 	// map: symbol -> []trade
@@ -337,11 +345,6 @@ func NewExchangeSession(name string, exchange types.Exchange) *ExchangeSession {
 	session.AccountValueCalculator = NewAccountValueCalculator(
 		session, priceSolver, currency2.USDT,
 	)
-
-	session.OrderExecutor = &ExchangeOrderExecutor{
-		// copy the notification system so that we can route
-		Session: session,
-	}
 
 	return session
 }
@@ -576,10 +579,6 @@ func (session *ExchangeSession) Init(ctx context.Context, environ *Environment) 
 			logger.Infof("session %s account balances:\n%s", session.Name, balances.NotZero().String())
 		}
 
-		// forward trade updates and order updates to the order executor
-		session.UserDataStream.OnTradeUpdate(session.OrderExecutor.EmitTradeUpdate)
-		session.UserDataStream.OnOrderUpdate(session.OrderExecutor.EmitOrderUpdate)
-
 		session.UserDataStream.OnBalanceSnapshot(func(balances types.BalanceMap) {
 			session.accountMutex.Lock()
 			session.Account.UpdateBalances(balances)
@@ -700,8 +699,78 @@ func (session *ExchangeSession) Init(ctx context.Context, environ *Environment) 
 		}
 	}
 
+	if !session.PublicOnly && !IsBackTesting &&
+		session.ExecutionFeedConfig != nil && session.ExecutionFeedConfig.Enabled {
+		history, _ := session.Exchange.(types.ExchangeTradeHistoryService)
+		session.executionFeed = core.NewExecutionFeed(
+			session.Name, session.ExchangeName, history, *session.ExecutionFeedConfig,
+		)
+		orderQuery, _ := session.Exchange.(types.ExchangeOrderQueryService)
+		session.executionFeed.EnableOrderReconciliation(session.Exchange, orderQuery)
+		if session.ExecutionFeedConfig.Persistence.Enabled {
+			session.enableExecutionFeedPersistence(ctx, environ, logger)
+		}
+		session.executionFeed.BindStream(session.UserDataStream)
+		session.UserDataStream.OnStart(func() {
+			go session.executionFeed.Run(ctx)
+		})
+	}
+
 	session.IsInitialized = true
 	return nil
+}
+
+// enableExecutionFeedPersistence makes the execution feed write the session's
+// trades and orders to the database. See
+// agent/design/0004-execution-feed-persistence.md.
+func (session *ExchangeSession) enableExecutionFeedPersistence(
+	ctx context.Context, environ *Environment, logger log.FieldLogger,
+) {
+	if environ == nil || environ.DatabaseService == nil || environ.DatabaseService.DB == nil {
+		logger.Warnf("executionFeed.persistence is enabled but no database is configured, the execution feed does not persist")
+		return
+	}
+
+	db := environ.DatabaseService.DB
+	isIsolated := (session.Margin && session.IsolatedMargin) || (session.Futures && session.IsolatedFutures)
+	store := service.NewExecutionStore(db, session.ExchangeName, session.Margin, session.Futures, isIsolated)
+	session.executionFeed.EnablePersistence(store)
+
+	lock, lockName, err := service.AcquireExecutionWriterLock(ctx, db, session.Name)
+	switch {
+	case err != nil:
+		logger.WithError(err).Warnf("unable to take the execution writer lock, bbgo sync cannot tell that this process writes the trades")
+	case lock == nil && db.DriverName() == "mysql":
+		logger.Warnf("another process holds the execution writer lock %s: two processes are writing this session's trades and orders",
+			lockName)
+	default:
+		session.executionWriterLock = lock
+	}
+
+	logger.Infof("the execution feed writes the trades and orders to the database")
+}
+
+// CloseExecutionFeed flushes the trades and orders the execution feed has not
+// written yet, and releases the execution writer lock. Call it on shutdown,
+// once the streams are closed.
+func (session *ExchangeSession) CloseExecutionFeed(ctx context.Context) error {
+	if session.executionFeed == nil {
+		return nil
+	}
+
+	err := session.executionFeed.Close()
+	if lerr := session.executionWriterLock.Release(ctx); err == nil {
+		err = lerr
+	}
+	session.executionWriterLock = nil
+	return err
+}
+
+// ExecutionFeed returns the session's execution feed, or nil when it is not
+// enabled. Bind to it instead of UserDataStream to receive each trade and each
+// order state change once, including the ones the stream missed.
+func (session *ExchangeSession) ExecutionFeed() *core.ExecutionFeed {
+	return session.executionFeed
 }
 
 func (session *ExchangeSession) InitSymbols(ctx context.Context, environ *Environment) error {
@@ -1241,10 +1310,6 @@ func (session *ExchangeSession) InitExchange(name string, ex types.Exchange) err
 	session.positions = make(map[string]*types.Position)
 	session.standardIndicatorSets = make(map[string]*StandardIndicatorSet)
 	session.indicators = make(map[string]*IndicatorSet)
-	session.OrderExecutor = &ExchangeOrderExecutor{
-		// copy the notification system so that we can route
-		Session: session,
-	}
 
 	session.usedSymbols = make(map[string]struct{})
 	session.initializedSymbols = make(map[string]struct{})

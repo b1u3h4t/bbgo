@@ -13,7 +13,7 @@ import (
 
 	"github.com/c9s/bbgo/pkg/exchange/batch"
 	"github.com/c9s/bbgo/pkg/exchange/binance"
-	"github.com/c9s/bbgo/pkg/exchange/binance/binanceapi"
+	"github.com/c9s/bbgo/pkg/types"
 )
 
 // /fapi/v1/income costs weight 30 per call, so income history is cached in the
@@ -25,10 +25,10 @@ const (
 	incomeChunkSpan   = 7 * 24 * time.Hour
 )
 
-var analysisIncomeTypes = []binanceapi.FuturesIncomeType{
-	binanceapi.FuturesIncomeRealizedPnL,
-	binanceapi.FuturesIncomeCommission,
-	binanceapi.FuturesIncomeFundingFee,
+var analysisIncomeTypes = []types.FuturesIncomeType{
+	types.FuturesIncomeRealizedPnL,
+	types.FuturesIncomeCommission,
+	types.FuturesIncomeFundingFee,
 }
 
 type incomeRecord struct {
@@ -87,7 +87,7 @@ func ensureIncomeTables(ctx context.Context, db *sqlx.DB, driver string) error {
 	return incomeTablesErr
 }
 
-func insertIncomes(ctx context.Context, db *sqlx.DB, driver string, rows []binanceapi.FuturesIncome) error {
+func insertIncomes(ctx context.Context, db *sqlx.DB, driver string, rows []types.FuturesIncome) error {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -108,7 +108,7 @@ func insertIncomes(ctx context.Context, db *sqlx.DB, driver string, rows []binan
 	}
 	defer stmt.Close()
 	for _, r := range rows {
-		if _, err := stmt.ExecContext(ctx, string(r.IncomeType), r.TranId, r.Symbol, r.Asset, r.Income.String(), r.Time.Time().UnixMilli()); err != nil {
+		if _, err := stmt.ExecContext(ctx, string(r.IncomeType), r.TxnID, r.Symbol, r.Asset, r.Income.String(), r.Time.UnixMilli()); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
@@ -116,7 +116,7 @@ func insertIncomes(ctx context.Context, db *sqlx.DB, driver string, rows []binan
 	return tx.Commit()
 }
 
-func setIncomeCursor(ctx context.Context, db *sqlx.DB, driver string, incomeType binanceapi.FuturesIncomeType, until time.Time) error {
+func setIncomeCursor(ctx context.Context, db *sqlx.DB, driver string, incomeType types.FuturesIncomeType, until time.Time) error {
 	q := `INSERT INTO analysis_futures_income_sync (income_type, synced_until_ms) VALUES (?, ?)`
 	if driver == "mysql" {
 		q += ` ON DUPLICATE KEY UPDATE synced_until_ms = VALUES(synced_until_ms)`
@@ -207,7 +207,7 @@ func (s *Server) loadIncomes(
 					Symbol:     r.Symbol,
 					Asset:      r.Asset,
 					Income:     r.Income.Float64(),
-					TimeMs:     r.Time.Time().UnixMilli(),
+					TimeMs:     r.Time.UnixMilli(),
 				})
 			}
 		}

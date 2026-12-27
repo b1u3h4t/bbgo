@@ -84,6 +84,7 @@ var defaultProjectionMonths = []int{1, 3}
 //     assets:                  # per asset
 //     USDT: 600
 //     limitBorrow: true        # borrow only what the budgets can still pay for
+//     bufferRatio: "2%"        # reserve 2% of each budget for price or rate changes
 type InterestEstimateConfig struct {
 	// Interval is the estimate interval, 0 turns the estimate off
 	Interval types.Duration `json:"interval"`
@@ -141,6 +142,10 @@ type InterestBudgetConfig struct {
 	// the estimate is incomplete. Nothing is repaid. Off by default: the budgets
 	// then only report.
 	LimitBorrow bool `json:"limitBorrow,omitempty"`
+
+	// BufferRatio reserves a fraction of each monthly budget for fluctuations.
+	// Only new borrowing uses the reduced ceiling; repayment and alerts use 100%.
+	BufferRatio fixedpoint.Value `json:"bufferRatio,omitempty"`
 }
 
 // Validate checks the price mode, the projection months and the budget
@@ -150,6 +155,13 @@ func (c *InterestEstimateConfig) Validate() error {
 	}
 
 	if c.Budget != nil {
+		if ratio := c.Budget.BufferRatio; ratio.Sign() < 0 || ratio.Compare(fixedpoint.One) >= 0 {
+			return fmt.Errorf("invalid interest budget bufferRatio %s, expected 0 <= bufferRatio < 1", ratio)
+		}
+		if !c.Budget.BufferRatio.IsZero() && !c.Budget.LimitBorrow {
+			return fmt.Errorf("interest budget bufferRatio requires limitBorrow")
+		}
+
 		if c.Budget.MonthlyUSDT.Sign() < 0 {
 			return fmt.Errorf("invalid interest budget monthlyUSDT %s, expected a positive number, or 0 for no budget", c.Budget.MonthlyUSDT.String())
 		}
@@ -496,6 +508,8 @@ type interestEstimateWorker struct {
 	// budgetAlerter raises the interest budget alert, nil when interestBudgetAlert is not set
 	budgetAlerter *interestBudgetAlerter
 
+	repay func(context.Context, string, fixedpoint.Value) error
+
 	// limiter limits what autoborrow borrows to the budgets, nil unless
 	// budget.limitBorrow is set. It is given the figures of every tick.
 	limiter *interestBudgetLimiter
@@ -722,49 +736,74 @@ func (w *interestEstimateWorker) tick(ctx context.Context) *interestEstimate {
 	// an asset that only has rows, e.g. synced by `bbgo sync`: it is counted now
 	// and synced from the next tick
 	w.cover(sortedKeys(realized.Assets))
-	assets := w.coveredAssets()
 
 	// a rate is needed to project a debt and to value a borrow, and is reported
 	// for every autoborrow asset
 	rates := w.queryRates(ctx, unionSorted(unionSorted(configured, borrowable), borrowed))
-	projection := margininterest.ProjectAssets(assets, debts, rates, w.pricer, hours)
-	for range projection.MissingPrice {
-		w.countError("price")
-	}
-
-	var rolling []margininterest.Projection
-	for _, h := range w.config.projectionHours() {
-		rolling = append(rolling, margininterest.ProjectAssets(assets, debts, rates, w.pricer, h))
-	}
 
 	est := &interestEstimate{
 		Time:           now,
 		Month:          month.Start,
 		RemainingHours: hours,
-		Projection:     projection,
 		Realized:       realized,
 		RealizedOK:     realizedOK,
-		MonthTotalUSDT: realized.TotalUSDT.Add(projection.TotalUSDT),
-		Rolling:        rolling,
 		Unattributed:   unattributed,
 		StalePrice:     sortedKeys(w.priceFailed),
 	}
-
-	for _, asset := range est.StalePrice {
-		if _, ok := debts[asset]; ok {
-			est.StaleDebtPrice = append(est.StaleDebtPrice, asset)
-		}
-	}
-	est.RollingComplete = w.interestQueryService != nil && allComplete(rolling) && len(est.StaleDebtPrice) == 0
 
 	for asset := range w.syncFailed {
 		est.SyncFailed = append(est.SyncFailed, asset)
 	}
 	sort.Strings(est.SyncFailed)
 
+	w.projectMonth(est, debts, rates, charged)
+	if a := w.budgetAlerter; a != nil && a.repayBeforeAlert {
+		debts = w.repayBudgets(ctx, est, debts, rates, charged)
+	}
+	for range est.Projection.MissingPrice {
+		w.countError("price")
+	}
+	assets := w.coveredAssets()
+	for _, h := range w.config.projectionHours() {
+		est.Rolling = append(est.Rolling, margininterest.ProjectAssets(assets, debts, rates, w.pricer, h))
+	}
+	est.RollingComplete = w.interestQueryService != nil && allComplete(est.Rolling) && len(est.StaleDebtPrice) == 0
+
+	if w.limiter != nil {
+		w.limiter.set(w.budgetBasis(est, charged, rates))
+	}
+
+	w.log(est, rates)
+	w.publish(est)
+	if w.budgetAlerter != nil {
+		w.budgetAlerter.update(est)
+	}
+	return est
+}
+
+// projectMonth revalues current debts without fetching the tick's rates or
+// syncing history again. Repayment changes principal, not the charges to date.
+func (w *interestEstimateWorker) projectMonth(
+	est *interestEstimate, debts types.BalanceMap, rates types.MarginNextHourlyInterestRateMap, charged margininterest.Realized,
+) {
+	w.projectMonthWithPricer(est, debts, rates, charged, w.pricer)
+}
+
+func (w *interestEstimateWorker) projectMonthWithPricer(
+	est *interestEstimate, debts types.BalanceMap, rates types.MarginNextHourlyInterestRateMap,
+	charged margininterest.Realized, pricer margininterest.PriceFunc,
+) {
+	est.Projection = margininterest.ProjectAssets(w.coveredAssets(), debts, rates, pricer, est.RemainingHours)
+	est.MonthTotalUSDT = est.Realized.TotalUSDT.Add(est.Projection.TotalUSDT)
+	est.StaleDebtPrice = nil
+	for _, asset := range est.StalePrice {
+		if _, ok := debts[asset]; ok {
+			est.StaleDebtPrice = append(est.StaleDebtPrice, asset)
+		}
+	}
 	est.MissingHistory = w.sessionHistoryMissing(est) || len(w.syncFailed) > 0
 	// every asset of the estimate is listed, borrowed or not
-	est.Assets = margininterest.MonthByAsset(projection, realized)
+	est.Assets = margininterest.MonthByAsset(est.Projection, est.Realized)
 	for asset, m := range est.Assets {
 		m.MissingHistory = w.assetHistoryMissing(est, asset)
 		if m.MissingHistory {
@@ -776,19 +815,9 @@ func (w *interestEstimateWorker) tick(ctx context.Context) *interestEstimate {
 
 	// realized is valued at the current price in the current price mode, so there
 	// every stale price counts
-	est.Complete = w.complete(est, realized) && len(est.StalePrice) == 0
+	est.Complete = w.complete(est, est.Realized) && len(est.StalePrice) == 0
 
 	w.evaluateBudgets(est, charged)
-	if w.limiter != nil {
-		w.limiter.set(w.budgetBasis(est, charged, rates))
-	}
-
-	w.log(est, rates)
-	w.publish(est)
-	if w.budgetAlerter != nil {
-		w.budgetAlerter.update(est)
-	}
-	return est
 }
 
 // complete reports whether est has every rate, every price and every row, with

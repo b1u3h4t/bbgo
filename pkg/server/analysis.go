@@ -14,7 +14,6 @@ import (
 
 	"github.com/c9s/bbgo/pkg/bbgo"
 	"github.com/c9s/bbgo/pkg/exchange/binance"
-	"github.com/c9s/bbgo/pkg/exchange/binance/binanceapi"
 	"github.com/c9s/bbgo/pkg/strategy/grid2"
 	"github.com/c9s/bbgo/pkg/types"
 )
@@ -73,11 +72,11 @@ func analysisPnLRange(period string, now time.Time, loc *time.Location) (start, 
 func queryFuturesIncomeChunked(
 	ctx context.Context,
 	ex *binance.Exchange,
-	incomeType binanceapi.FuturesIncomeType,
+	incomeType types.FuturesIncomeType,
 	start, end time.Time,
-) ([]binanceapi.FuturesIncome, error) {
+) ([]types.FuturesIncome, error) {
 	const maxSpan = 7 * 24 * time.Hour
-	var all []binanceapi.FuturesIncome
+	var all []types.FuturesIncome
 	seen := make(map[int64]struct{})
 	cur := start
 	for cur.Before(end) {
@@ -91,11 +90,11 @@ func queryFuturesIncomeChunked(
 			return all, err
 		}
 		for _, r := range rows {
-			if r.TranId != 0 {
-				if _, ok := seen[r.TranId]; ok {
+			if r.TxnID != 0 {
+				if _, ok := seen[r.TxnID]; ok {
 					continue
 				}
-				seen[r.TranId] = struct{}{}
+				seen[r.TxnID] = struct{}{}
 			}
 			all = append(all, r)
 		}
@@ -1082,14 +1081,14 @@ func (s *Server) analysisTodayPnL(c *gin.Context) {
 	}
 
 	addAgg := func(a *agg, incomeType string, inc float64, asset string) {
-		switch binanceapi.FuturesIncomeType(incomeType) {
-		case binanceapi.FuturesIncomeRealizedPnL:
+		switch types.FuturesIncomeType(incomeType) {
+		case types.FuturesIncomeRealizedPnL:
 			a.Realized += inc
-		case binanceapi.FuturesIncomeCommission:
+		case types.FuturesIncomeCommission:
 			usdt, bnb := toUSDT(inc, asset)
 			a.CommissionUSDT += usdt
 			a.CommissionBNB += bnb
-		case binanceapi.FuturesIncomeFundingFee:
+		case types.FuturesIncomeFundingFee:
 			a.Funding += inc
 		}
 	}
@@ -1119,14 +1118,14 @@ func (s *Server) analysisTodayPnL(c *gin.Context) {
 		}
 		addAgg(bySym[sym], r.IncomeType, inc, r.Asset)
 		addAgg(byDay[dayKey], r.IncomeType, inc, r.Asset)
-		switch binanceapi.FuturesIncomeType(r.IncomeType) {
-		case binanceapi.FuturesIncomeRealizedPnL:
+		switch types.FuturesIncomeType(r.IncomeType) {
+		case types.FuturesIncomeRealizedPnL:
 			totRealized += inc
-		case binanceapi.FuturesIncomeCommission:
+		case types.FuturesIncomeCommission:
 			usdt, bnb := toUSDT(inc, r.Asset)
 			totCommUSDT += usdt
 			totCommBNB += bnb
-		case binanceapi.FuturesIncomeFundingFee:
+		case types.FuturesIncomeFundingFee:
 			totFunding += inc
 		}
 	}

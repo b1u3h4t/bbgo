@@ -17,16 +17,19 @@ const DateFormat = "2006-01-02"
 type ExchangeName string
 
 const (
-	ExchangeMax      ExchangeName = "max"
-	ExchangeBinance  ExchangeName = "binance"
-	ExchangeOKEx     ExchangeName = "okex"
-	ExchangeKucoin   ExchangeName = "kucoin"
-	ExchangeBitget   ExchangeName = "bitget"
-	ExchangeBacktest ExchangeName = "backtest"
-	ExchangeBybit    ExchangeName = "bybit"
-	ExchangeCoinBase ExchangeName = "coinbase"
-	ExchangeBitfinex ExchangeName = "bitfinex"
-	ExchangeBackpack ExchangeName = "backpack"
+	ExchangeMax           ExchangeName = "max"
+	ExchangeBinance       ExchangeName = "binance"
+	ExchangeOKEx          ExchangeName = "okex"
+	ExchangeKucoin        ExchangeName = "kucoin"
+	ExchangeBitget        ExchangeName = "bitget"
+	ExchangeBacktest      ExchangeName = "backtest"
+	ExchangeBybit         ExchangeName = "bybit"
+	ExchangeCoinBase      ExchangeName = "coinbase"
+	ExchangeBitfinex      ExchangeName = "bitfinex"
+	ExchangeBackpack      ExchangeName = "backpack"
+	ExchangeKraken        ExchangeName = "kraken"
+	ExchangeKrakenFutures ExchangeName = "krakenfutures"
+	ExchangeFubon         ExchangeName = "fubon"
 )
 
 var SupportedExchanges = map[ExchangeName]struct{}{
@@ -39,6 +42,7 @@ var SupportedExchanges = map[ExchangeName]struct{}{
 	ExchangeCoinBase: {},
 	ExchangeBitfinex: {},
 	ExchangeBackpack: {},
+	ExchangeKraken:   {},
 	// note: we are not using "backtest"
 }
 
@@ -61,11 +65,15 @@ func (n *ExchangeName) UnmarshalJSON(data []byte) error {
 }
 
 func (n ExchangeName) IsValid() bool {
+	// SupportedExchanges is also the session list of a backtest without backtest.sessions and
+	// leaves some exchanges out (e.g. krakenfutures), so the known names count as valid too.
+	// exchange.Register adds out-of-tree exchanges to SupportedExchanges only.
 	if _, exist := SupportedExchanges[n]; exist {
 		return true
 	}
 
-	return false
+	_, exist := AllExchangeNames[n]
+	return exist
 }
 
 func (n ExchangeName) String() string {
